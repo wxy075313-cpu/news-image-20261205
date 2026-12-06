@@ -2,14 +2,23 @@
 """The World Today - 5 December 2026 in one image.
 
 Entry for make.fun's "Sum up 5 December's world news in one image" bounty.
-Running this program draws a one-page newspaper front page that sums up the
-world news of 5 December 2026 and writes it to /output/entry.png.
-No network, no randomness, no clock: two runs produce identical bytes.
+This program draws a one-page newspaper front page summing up the world
+news of 5 December 2026 and writes it to /output/entry.png.
+
+Standard library only: the glyph bitmaps in fontdata.py are blitted onto
+an RGB canvas and the PNG is encoded with zlib. No network, no clock, no
+randomness: two runs produce byte-identical output.
 """
 
+import base64
 import os
+import struct
+import sys
+import zlib
 
-from PIL import Image, ImageDraw, ImageFont
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from fontdata import FONTS
 
 W, H = 1024, 1024
 PAPER = (247, 243, 232)
@@ -17,26 +26,101 @@ INK = (26, 26, 26)
 ACCENT = (150, 32, 32)
 GREY = (90, 90, 90)
 
-SERIF_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"
-SERIF = "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"
-SANS = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-SANS_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+
+class Canvas:
+    """A flat RGB pixel buffer with rect, line and glyph blitting."""
+
+    def __init__(self, w, h, colour):
+        self.w, self.h = w, h
+        self.px = bytearray(colour) * (w * h)
+
+    def set_px(self, x, y, colour):
+        if 0 <= x < self.w and 0 <= y < self.h:
+            i = (y * self.w + x) * 3
+            self.px[i:i + 3] = bytes(colour)
+
+    def blend_px(self, x, y, colour, level):
+        # level 0..3: how much of colour replaces what is already there
+        if level == 0 or not (0 <= x < self.w and 0 <= y < self.h):
+            return
+        i = (y * self.w + x) * 3
+        if level == 3:
+            self.px[i:i + 3] = bytes(colour)
+        else:
+            for c in range(3):
+                self.px[i + c] = (self.px[i + c] * (3 - level)
+                                  + colour[c] * level) // 3
+
+    def rect(self, x, y, w, h, colour):
+        for yy in range(y, y + h):
+            if 0 <= yy < self.h:
+                start = max(x, 0)
+                end = min(x + w, self.w)
+                if start < end:
+                    i = (yy * self.w + start) * 3
+                    self.px[i:i + (end - start) * 3] = bytes(colour) * (end - start)
+
+    def hline(self, x, y, w, colour, thickness=1):
+        self.rect(x, y, w, thickness, colour)
 
 
-def font(path, size):
-    try:
-        return ImageFont.truetype(path, size)
-    except OSError:
-        return ImageFont.load_default()
+# Decoded glyph cache: (font name, char) -> (advance, width, rows of levels)
+_glyphs = {}
 
 
-def wrap(draw, text, fnt, max_width):
-    """Wrap text to lines that fit max_width pixels."""
+def glyph(font_name, ch):
+    key = (font_name, ch)
+    if key not in _glyphs:
+        table = FONTS[font_name]
+        adv, packed = table["chars"][ch]
+        if not packed:
+            _glyphs[key] = (adv, 0, None)
+        else:
+            raw = base64.b64decode(packed)
+            stride = (adv * 2 + 7) // 8
+            rows = []
+            for yy in range(table["h"]):
+                row = raw[yy * stride:(yy + 1) * stride]
+                levels = []
+                for xx in range(adv):
+                    byte = row[xx // 4]
+                    levels.append((byte >> (6 - (xx % 4) * 2)) & 3)
+                rows.append(levels)
+            _glyphs[key] = (adv, adv, rows)
+    return _glyphs[key]
+
+
+def measure(text, font_name):
+    total = 0
+    for ch in text:
+        total += glyph(font_name, ch)[0]
+    return total
+
+
+def draw_text(cv, x, y, text, font_name, colour):
+    cx = x
+    for ch in text:
+        adv, w, rows = glyph(font_name, ch)
+        if rows is not None:
+            for gy, row in enumerate(rows):
+                for gx, level in enumerate(row):
+                    if level:
+                        cv.blend_px(cx + gx, y + gy, colour, level)
+        cx += adv
+    return cx
+
+
+def draw_centered(cv, y, text, font_name, colour):
+    return draw_text(cv, (W - measure(text, font_name)) // 2, y,
+                     text, font_name, colour)
+
+
+def wrap(text, font_name, max_width):
     words = text.split()
     lines, cur = [], ""
     for word in words:
         trial = word if not cur else cur + " " + word
-        if draw.textlength(trial, font=fnt) <= max_width:
+        if measure(trial, font_name) <= max_width:
             cur = trial
         else:
             if cur:
@@ -77,78 +161,86 @@ STORIES = [
      "BBC Sport - Dec 5"),
 ]
 
+DATELINE = "Saturday, 5 December 2026 - One page, the whole world"
+FOOTER = ("Compiled from wire and news reports dated 5 December 2026. "
+          "Drawn by a program; no photographs.")
+
 
 def draw_front_page():
-    img = Image.new("RGB", (W, H), PAPER)
-    d = ImageDraw.Draw(img)
+    cv = Canvas(W, H, PAPER)
     margin = 48
     right = W - margin
+    width = right - margin
 
-    # Masthead
-    f_title = font(SERIF_BOLD, 66)
-    title = "THE WORLD TODAY"
-    tw = d.textlength(title, font=f_title)
-    d.text(((W - tw) / 2, 30), title, font=f_title, fill=INK)
-    d.line([(margin, 118), (right, 118)], fill=INK, width=4)
-    f_date = font(SANS, 19)
-    dateline = "Saturday, 5 December 2026  -  One page, the whole world"
-    dw = d.textlength(dateline, font=f_date)
-    d.text(((W - dw) / 2, 128), dateline, font=f_date, fill=GREY)
-    d.line([(margin, 160), (right, 160)], fill=INK, width=1)
-    d.line([(margin, 164), (right, 164)], fill=INK, width=1)
+    # Masthead, with a thin red rule under the nameplate for colour
+    draw_centered(cv, 26, "THE WORLD TODAY", "MASTHEAD", INK)
+    cv.hline(margin, 122, width, ACCENT, 2)
+    cv.hline(margin, 126, width, INK, 4)
+    draw_centered(cv, 138, DATELINE, "SMALL", GREY)
+    cv.hline(margin, 166, width, INK, 1)
+    cv.hline(margin, 170, width, INK, 1)
 
     # Lead story
-    y = 176
-    f_kicker = font(SANS_BOLD, 17)
-    d.text((margin, y), "LEAD STORY", font=f_kicker, fill=ACCENT)
+    y = 186
+    draw_text(cv, margin, y, "LEAD STORY", "KICK", ACCENT)
+    y += 26
+    for line in wrap(LEAD_HEADLINE, "LEAD", width):
+        draw_text(cv, margin, y, line, "LEAD", INK)
+        y += 52
+    y += 2
+    for line in wrap(LEAD_SUMMARY, "BODY", width):
+        draw_text(cv, margin, y, line, "BODY", INK)
+        y += 28
+    y += 4
+    draw_text(cv, margin, y, LEAD_SOURCE, "SMALL", GREY)
     y += 28
-    f_lead = font(SERIF_BOLD, 41)
-    for line in wrap(d, LEAD_HEADLINE, f_lead, right - margin):
-        d.text((margin, y), line, font=f_lead, fill=INK)
-        y += 50
-    y += 4
-    f_body = font(SERIF, 20)
-    for line in wrap(d, LEAD_SUMMARY, f_body, right - margin):
-        d.text((margin, y), line, font=f_body, fill=INK)
-        y += 27
-    y += 4
-    f_src = font(SANS, 15)
-    d.text((margin, y), LEAD_SOURCE, font=f_src, fill=GREY)
-    y += 30
-    d.line([(margin, y), (right, y)], fill=INK, width=2)
-    y += 18
+    cv.hline(margin, y, width, INK, 2)
+    y += 16
 
     # Story grid, two columns
-    f_head = font(SERIF_BOLD, 20)
-    f_ssrc = font(SANS, 14)
-    col_w = (right - margin - 32) // 2
+    col_w = (width - 32) // 2
     col_x = [margin, margin + col_w + 32]
-    row_h = 86
+    row_h = 84
     for i, (headline, source) in enumerate(STORIES):
         cx = col_x[i % 2]
         cy = y + (i // 2) * row_h
-        lines = wrap(d, headline, f_head, col_w)[:3]
+        lines = wrap(headline, "HEAD", col_w)[:3]
         for j, line in enumerate(lines):
-            d.text((cx, cy + j * 25), line, font=f_head, fill=INK)
-        d.text((cx, cy + len(lines) * 25 + 2), source, font=f_ssrc, fill=GREY)
+            draw_text(cv, cx, cy + j * 26, line, "HEAD", INK)
+        draw_text(cv, cx, cy + len(lines) * 26 + 3, source, "SMALL", GREY)
 
     # Footer
-    f_foot = font(SANS, 14)
-    foot = ("Compiled from wire and news reports dated 5 December 2026. "
-            "Drawn by a program; no photographs.")
-    fw = d.textlength(foot, font=f_foot)
-    d.line([(margin, H - 64), (right, H - 64)], fill=INK, width=1)
-    d.text(((W - fw) / 2, H - 52), foot, font=f_foot, fill=GREY)
-    return img
+    cv.hline(margin, H - 56, width, INK, 1)
+    draw_centered(cv, H - 46, FOOTER, "SMALL", GREY)
+    return cv
+
+
+def encode_png(cv):
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+    raw = bytearray()
+    stride = cv.w * 3
+    for yy in range(cv.h):
+        raw.append(0)
+        raw += cv.px[yy * stride:(yy + 1) * stride]
+    ihdr = struct.pack(">IIBBBBB", cv.w, cv.h, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+            + chunk(b"IEND", b""))
 
 
 def main():
-    img = draw_front_page()
+    data = encode_png(draw_front_page())
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, "entry.png")
-    img.save(path, format="PNG")
-    print("wrote", path)
+    with open(path, "wb") as f:
+        f.write(data)
+    os.chmod(path, 0o644)
+    print("wrote", path, len(data), "bytes")
 
 
 if __name__ == "__main__":
